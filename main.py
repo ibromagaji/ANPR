@@ -1,196 +1,231 @@
-from collections import defaultdict, deque
+import math
+import re
+import sys
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
+
 import cv2
-import easyocr
 import numpy as np
+import onnxruntime as ort
+import requests
 from ultralytics import YOLO
 
-# Load YOLO model and OCR reader
-model = YOLO("license_plate_best.pt")
-reader = easyocr.Reader(["en"], gpu=True)
+BASE = Path(__file__).parent
+DET_MODEL_PATH = str(BASE / "license_plate_best.pt")
+REC_MODEL_PATH = str(BASE / "en_PP-OCRv4_rec_infer(1).onnx")
+DICT_PATH = BASE / "en_dict.txt"
+CROPS_DIR = BASE / "crops"
 
-# Tracks plate detections over frames
-plate_history = defaultdict(lambda: deque(maxlen=12))
-plate_final = {}
-plate_confidence = defaultdict(int)
+DET_CONF = 0.3       # minimum detector confidence
+TOP_K = 5            # crops kept per vehicle
+MAX_MISSED = 45      # frames unseen before a vehicle counts as gone
+MIN_HITS = 3         # ignore tracks seen fewer times (flicker)
+MIN_W, MIN_H = 40, 12
+OCR_MIN_SCORE = 0.5
+MIN_CHARS = 4
+REC_H, REC_MAX_W = 48, 320
+API_URL = "http://127.0.0.1:8000/detections"
+REPEAT_WINDOW = 5    # seconds in which the same plate is not sent again
 
-CONF_THRES = 0.3
+PLATE_PATTERN = re.compile(r"^[A-Z]{2}[0-9]{2}[A-Z]{3}$")
+TO_DIGIT = str.maketrans("OQDILZSGB", "000112568")
+TO_LETTER = str.maketrans("012568", "OIZSGB")
+CONFUSABLE = str.maketrans("OQISBZ", "001582")
 
 
-def plate_preprocess(plate_image):
-    """Preprocesses a cropped license plate image for OCR extraction."""
-    if plate_image.size == 0:
-        return ""
+@dataclass
+class Track:
+    hits: int = 0
+    last_seen: int = 0
+    shots: list = field(default_factory=list)  # (quality, det_conf, crop)
 
-    grey_image = cv2.cvtColor(plate_image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(grey_image, (3, 3), 0)
-    thres = cv2.adaptiveThreshold(
-        blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 11, 2
-    )
-    plate_resized = cv2.resize(
-        thres, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC
-    )
+    def add(self, crop, det_conf):
+        self.shots.append((quality(crop, det_conf), det_conf, crop.copy()))
+        self.shots.sort(key=lambda s: s[0], reverse=True)
+        del self.shots[TOP_K:]
 
+
+def quality(crop, det_conf):
+    """Higher is better: sharp, large, confidently detected."""
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    h, w = gray.shape
+    # Same height for every crop, so sharpness values are comparable
+    gray = cv2.resize(gray, (max(1, round(REC_H * w / h)), REC_H))
+    sharpness = cv2.Laplacian(gray, cv2.CV_64F).var()
+    return sharpness * math.sqrt(w * h) * det_conf
+
+
+class Recognizer:
+    def __init__(self):
+        self.sess = ort.InferenceSession(REC_MODEL_PATH, providers=["CPUExecutionProvider"])
+        self.input = self.sess.get_inputs()[0].name
+        lines = DICT_PATH.read_text(encoding="utf-8").splitlines()
+        self.chars = ["<blank>"] + lines + [" "]
+        n = self.sess.get_outputs()[0].shape[-1]
+        if isinstance(n, int) and n != len(self.chars):
+            raise ValueError(f"Model has {n} classes, dictionary gives {len(self.chars)}")
+        self.allowed = np.array(
+            [i == 0 or (len(c) == 1 and c.isascii() and c.isalnum())
+             for i, c in enumerate(self.chars)]
+        )
+
+    def read(self, img):
+        """Return (text, mean confidence) for one plate crop."""
+        h, w = img.shape[:2]
+        new_w = max(8, min(REC_MAX_W, math.ceil(REC_H * w / h)))
+        x = cv2.resize(img, (new_w, REC_H), interpolation=cv2.INTER_CUBIC)
+        x = (x.astype(np.float32) / 255.0 - 0.5) / 0.5
+        preds = self.sess.run(None, {self.input: x.transpose(2, 0, 1)[None]})[0][0]
+        preds = np.where(self.allowed, preds, 0.0)
+
+        chars, scores, prev = [], [], 0
+        for i, p in zip(preds.argmax(axis=1), preds.max(axis=1)):
+            if i != 0 and i != prev:
+                chars.append(self.chars[i])
+                scores.append(p)
+            prev = i
+        if not chars:
+            return "", 0.0
+        return "".join(chars).upper(), float(np.mean(scores))
+
+
+def fix_plate(text):
+    """Correct look-alike characters based on their position."""
+    if len(text) != 7:
+        return text
+    fixed = (text[:2].translate(TO_LETTER)
+             + text[2:4].translate(TO_DIGIT)
+             + text[4:].translate(TO_LETTER))
+    return fixed if PLATE_PATTERN.match(fixed) else text
+
+
+def vote(recognizer, track):
+    """OCR the best crops; the text with the highest total score wins."""
+    reads = defaultdict(list)
+    for _, _, crop in track.shots:
+        text, score = recognizer.read(crop)
+        text = fix_plate(text)
+        if len(text) >= MIN_CHARS and score >= OCR_MIN_SCORE:
+            reads[text].append(score)
+    if not reads:
+        return None
+    text = max(reads, key=lambda t: sum(reads[t]))
+    return text, float(np.mean(reads[text])), len(reads[text])
+
+
+sender = ThreadPoolExecutor(max_workers=1)
+recent = {}
+
+
+def send(detection):
     try:
-        ocr_result = reader.readtext(
-            plate_resized,
-            detail=0,
-            paragraph=True,
-            allowlist="ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-        )
-        if ocr_result:
-            return ocr_result[0].strip().upper().replace(" ", "")
-    except Exception:
-        pass
-
-    return ""
+        requests.post(API_URL, json=detection, timeout=5).raise_for_status()
+    except requests.RequestException as e:
+        print(f"Could not send {detection['plate_number']}: {e}")
 
 
-def get_stable_pattern(track_id, new_text):
-    """Stores OCR readings across frames and returns the most frequently seen text."""
-    if new_text and len(new_text.replace(" ", "")) >= 3:
-        cleaned_text = new_text.strip().upper()
-
-        if cleaned_text:
-            plate_history[track_id].append(cleaned_text)
-
-            text_counts = {}
-            for text in plate_history[track_id]:
-                text_counts[text] = text_counts.get(text, 0) + 1
-
-            most_common = max(text_counts, key=text_counts.get)
-            max_count = text_counts[most_common]
-
-            if max_count >= 2:
-                if (
-                    track_id not in plate_final
-                    or max_count > plate_confidence[track_id]
-                ):
-                    plate_final[track_id] = most_common
-                    plate_confidence[track_id] = max_count
-
-    return plate_final.get(track_id, "")
+def is_repeat(text):
+    key = text.translate(CONFUSABLE)  # used only for comparing
+    now = time.monotonic()
+    repeat = now - recent.get(key, float("-inf")) < REPEAT_WINDOW
+    recent[key] = now
+    return repeat
 
 
-def cleanup_stale_tracks(active_track_ids):
-    """Removes tracked IDs from memory when they are no longer in frame."""
-    active_set = set(active_track_ids)
+def on_plate(detection, crop):
+    """Called once per tracker ID: save the crop and send the result."""
+    if is_repeat(detection["plate_number"]):
+        return
+    print(f"{detection['plate_number']}  conf={detection['confidence']:.2f}  "
+          f"agreed={detection['agreed']}")
+    CROPS_DIR.mkdir(exist_ok=True)
+    name = f"{detection['plate_number']}_{detection['event_id'][:8]}.jpg"
+    cv2.imwrite(str(CROPS_DIR / name), crop)
+    sender.submit(send, detection)
 
-    tracked_keys = list(plate_history.keys())
-    for track_id in tracked_keys:
-        if track_id not in active_set:
-            del plate_history[track_id]
-            plate_final.pop(track_id, None)
-            plate_confidence.pop(track_id, None)
 
-
-def zoom_overlay(frame, x1, y1, x2, y2, text, track_id):
-    """Draws a zoomed view of the license plate and its text above the bounding box."""
-    stable_text = get_stable_pattern(track_id, text)
-
-    if stable_text and plate_confidence[track_id] >= 2:
-        overlay_h, overlay_w = 150, 400
-
-        oy1 = max(0, y1 - overlay_h - 40)
-        ox1 = x1
-        oy2, ox2 = oy1 + overlay_h, ox1 + overlay_w
-
-        if ox2 > frame.shape[1]:
-            ox1 = frame.shape[1] - overlay_w
-            ox2 = frame.shape[1]
-
-        if y2 > y1 and x2 > x1:
-            plate_crop = frame[y1:y2, x1:x2]
-
-            if plate_crop is not None and plate_crop.size > 0:
-                plate_resized = cv2.resize(plate_crop, (overlay_w, overlay_h))
-                if (
-                    oy1 >= 0
-                    and oy2 <= frame.shape[0]
-                    and ox1 >= 0
-                    and ox2 <= frame.shape[1]
-                ):
-                    frame[oy1:oy2, ox1:ox2] = plate_resized
-
-        display_text = f"{stable_text}"
-        cv2.putText(
-            frame,
-            display_text,
-            (ox1, oy1 - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.5,
-            (0, 0, 0),
-            5,
-        )
-        cv2.putText(
-            frame,
-            display_text,
-            (ox1, oy1 - 10),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            1.5,
-            (255, 255, 255),
-            4,
-        )
+def finalize(recognizer, track):
+    if track.hits < MIN_HITS or not track.shots:
+        return
+    result = vote(recognizer, track)
+    if result is None:
+        print("Vehicle left, but no readable plate")
+        return
+    text, confidence, agreed = result
+    on_plate(
+        {
+            "event_id": str(uuid4()),
+            "camera_id": "cam-1",
+            "plate_number": text,
+            "confidence": min(confidence, 1.0),
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "agreed": agreed,
+        },
+        track.shots[0][2],
+    )
 
 
 def main():
-    # Use 0 for default webcam, or replace with RTSP/HTTP stream URL
-    # e.g., camera_source = "rtsp://admin:password@192.168.1.100:554/stream1"
-    camera_source = 0
-
-    cap = cv2.VideoCapture(camera_source)
-
-    # Disable hardware video buffer to process real-time frames only
-    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
+    arg = sys.argv[1] if len(sys.argv) > 1 else "0"
+    cap = cv2.VideoCapture(int(arg) if arg.isdigit() else arg)
     if not cap.isOpened():
-        print("Error: Could not open live camera stream.")
-        return
+        sys.exit(f"Could not open video source: {arg}")
 
-    print("Live stream active. Press 'q' to quit.")
+    detector = YOLO(DET_MODEL_PATH)
+    recognizer = Recognizer()
+    tracks = {}
+    frame_idx = 0
 
+    cv2.namedWindow("ANPR", cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+    cv2.resizeWindow("ANPR", 1280, 720)
     while True:
-        # Flush outdated frame buffer for low latency
-        cap.grab()
-        ret, frame = cap.retrieve()
-
-        if not ret:
-            print("Failed to grab frame from stream. Reconnecting...")
+        ok, frame = cap.read()
+        if not ok:
             break
+        frame_idx += 1
+        fh, fw = frame.shape[:2]
+        display = frame.copy()  # draw here so crops stay clean
 
-        results = model.track(frame, persist=True, verbose=False)
-        current_frame_track_ids = []
+        boxes = detector.track(
+            frame, persist=True, tracker="bytetrack.yaml",
+            conf=DET_CONF, device="cpu", verbose=False,
+        )[0].boxes
 
-        for r in results:
-            boxes = r.boxes
+        if boxes.id is not None:
+            for xyxy, tid, conf in zip(boxes.xyxy.int().tolist(),
+                                       boxes.id.int().tolist(),
+                                       boxes.conf.tolist()):
+                x1, y1 = max(0, xyxy[0]), max(0, xyxy[1])
+                x2, y2 = min(fw, xyxy[2]), min(fh, xyxy[3])
+                track = tracks.setdefault(tid, Track())
+                track.hits += 1
+                track.last_seen = frame_idx
 
-            if boxes.id is not None:
-                track_ids = boxes.id.int().tolist()
-                high_conf_indices = [
-                    i
-                    for i, conf in enumerate(boxes.conf)
-                    if float(conf) > CONF_THRES
-                ]
+                # Skip tiny plates and ones cut off by the frame edge
+                cut_off = x1 <= 1 or y1 <= 1 or x2 >= fw - 1 or y2 >= fh - 1
+                if x2 - x1 >= MIN_W and y2 - y1 >= MIN_H and not cut_off:
+                    track.add(frame[y1:y2, x1:x2], conf)
 
-                for i in high_conf_indices:
-                    box = boxes[i]
-                    track_id = track_ids[i]
-                    current_frame_track_ids.append(track_id)
+                cv2.rectangle(display, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(display, f"#{tid}", (x1, max(20, y1 - 8)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
-                    x1, y1, x2, y2 = box.xyxy.int().tolist()[0]
+        gone = [t for t, tr in tracks.items() if frame_idx - tr.last_seen > MAX_MISSED]
+        for tid in gone:
+            finalize(recognizer, tracks.pop(tid))  # pop frees the crops
 
-                    plate_crop = frame[y1:y2, x1:x2]
-                    text = plate_preprocess(plate_crop)
-
-                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 3)
-                    zoom_overlay(frame, x1, y1, x2, y2, text, track_id)
-
-        # Remove memory state for targets that have left the scene
-        cleanup_stale_tracks(current_frame_track_ids)
-
-        cv2.imshow("Live License Plate Stream", frame)
-
+        cv2.imshow("ANPR", display)
         if cv2.waitKey(1) & 0xFF == ord("q"):
             break
+
+    # Vehicles still in view when the video ends
+    for track in tracks.values():
+        finalize(recognizer, track)
 
     cap.release()
     cv2.destroyAllWindows()

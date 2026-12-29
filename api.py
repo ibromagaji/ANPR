@@ -1,7 +1,7 @@
 from datetime import datetime
 from multiprocessing import connection
 from uuid import UUID
-
+import os
 import psycopg
 from fastapi import FastAPI
 from pydantic import BaseModel, Field
@@ -9,7 +9,7 @@ from psycopg.rows import dict_row
 from fastapi import WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
-DB_URL = "postgresql://ju5ti5:magaji%40123@localhost:5432/anpr_db"
+DB_URL = os.environ['DATABASE_URL']
 
 app = FastAPI()
 
@@ -89,3 +89,8 @@ async def list_detections():
         ).fetchall()
         return rows
 
+@app.get('/detections/count')
+def count_detections():
+    with psycopg.connect(DB_URL) as conn:
+        total = conn.execute("SELECT count(*) FROM detections").fetchone()[0]
+    return {"total": total}

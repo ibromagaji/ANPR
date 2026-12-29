@@ -1,57 +1,191 @@
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="en">
 <head>
-  <meta charset="utf-8">
-  <title>ANPR Dashboard</title>
-  <style>
-    body { font-family: sans-serif; max-width: 700px; margin: 2rem auto; }
-    table { width: 100%; border-collapse: collapse; }
-    td, th { padding: .5rem; border-bottom: 1px solid #ddd; text-align: left; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ANPR Live Log</title>
+<style>
+:root{color-scheme:dark;--bg:#0A0D0C;--surface:#111514;--line:#1E293B;--text:#d7dedb;--muted:#7d8a86;--green:#5c9a70;--amber:#c08f34;--red:#a8625c;--mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;--head:56px}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.4 system-ui,sans-serif}
+.wrap{max-width:1100px;margin:0 auto;padding:0 24px}
+header{position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
+header .wrap{display:flex;flex-wrap:wrap;gap:12px;align-items:center;min-height:55px;padding-top:8px;padding-bottom:8px}
+h1{font-size:15px;margin:0}
+.pill{display:flex;align-items:center;gap:6px;border:1px solid var(--line);border-radius:99px;padding:2px 10px;font-size:12px;color:var(--muted);margin-right:auto}
+.pill::before{content:"";width:7px;height:7px;border-radius:50%;background:var(--amber)}
+.pill[data-state=live]::before{background:var(--green)}
+.pill[data-state=offline]::before{background:var(--red)}
+input,select{background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:4px;padding:6px 10px;font:13px var(--mono)}
+input:focus-visible,select:focus-visible{outline:1px solid var(--green)}
+.stats{display:flex;flex-wrap:wrap;gap:6px 32px;margin:20px 0 12px;padding:8px 12px;border:1px solid var(--line);background:var(--surface);color:var(--muted);font-size:12px}
+.stats b{margin-left:8px;color:var(--text);font:600 13px var(--mono);font-variant-numeric:tabular-nums}
+#warn{color:var(--amber);margin:0 0 8px}
+table{width:100%;border-collapse:separate;border-spacing:0;background:var(--surface);border:1px solid var(--line);margin-bottom:40px;font-family:var(--mono);font-variant-numeric:tabular-nums}
+th{position:sticky;top:var(--head);z-index:1;background:var(--surface);color:var(--muted);text-align:left;font:600 12px system-ui,sans-serif}
+th,td{padding:8px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
+tbody tr:last-child td{border-bottom:0}
+.plate{display:inline-block;min-width:11ch;text-align:center;padding:2px 8px;background:#e9bd25;color:#111;border:1px solid #000;border-top:3px solid #1d5c36;border-radius:4px;font-weight:700;font-size:16px;letter-spacing:.06em}
+.conf{display:flex;align-items:center;gap:10px}
+.conf span:first-child{width:4ch;text-align:right}
+.bar{width:90px;height:4px;background:var(--line)}
+.bar i{display:block;height:100%}
+.date{color:var(--muted);font-size:12px;margin-left:10px}
+.empty{color:var(--muted);text-align:center;padding:28px;font-family:system-ui,sans-serif}
+tr.new td{animation:flash 1s ease-out}
+@keyframes flash{from{background:#1f3a29}to{background:transparent}}
+@media(max-width:600px){.wrap{padding:0 10px}th,td{padding:8px 6px}.bar,.date{display:none}.plate{font-size:13px;min-width:0}}
+</style>
 </head>
 <body>
-  <h1>Detected plates</h1>
-  <p id="status">connecting...</p>
+<header><div class="wrap">
+  <h1>ANPR Live Log</h1>
+  <div class="pill" id="pill" role="status">Connecting</div>
+  <input id="search" type="search" placeholder="Filter plate" aria-label="Filter by plate number">
+  <select id="camera" aria-label="Filter by camera"><option value="">All</option><option>cam-1</option></select>
+</div></header>
+<main class="wrap">
+  <div class="stats">
+    <div>Total Logged<b id="total">0</b></div>
+    <div>Last Seen<b id="last">–</b></div>
+    <div>Avg Confidence<b id="avg">–</b></div>
+  </div>
+  <p id="warn" hidden></p>
   <table>
-    <thead>
-      <tr><th>Plate Number</th><th>Confidence</th><th>Camera</th><th>Captured</th></tr>
-    </thead>
-    <tbody id="rows"></tbody>
+    <thead><tr><th>Plate</th><th>Camera</th><th>Confidence</th><th>Timestamp</th></tr></thead>
+    <tbody id="body"></tbody>
   </table>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const items = new Map();               // event_id -> detection
+const MAX_ROWS = 500;
+let total = null, capped = false, failures = 0;
 
-  <script>
-    const rows = document.getElementById("rows");
-    const status = document.getElementById("status");
+const el = (tag, text, cls) => {
+  const n = document.createElement(tag);
+  if (text !== undefined) n.textContent = text;
+  if (cls) n.className = cls;
+  return n;
+};
 
-    // Builds one table row. atTop = true puts it above the others.
-    function addRow(d, atTop) {
-      const tr = document.createElement("tr");
-      for (const value of [d.plate_number, d.confidence, d.camera_id, d.captured_at]) {
-        const td = document.createElement("td");
-        td.textContent = value;
-        tr.appendChild(td);
-      }
-      if (atTop) rows.prepend(tr);
-      else rows.appendChild(tr);
-    }
+function makeRow(d) {
+  const tr = el("tr"), when = new Date(d.captured_at);
+  const pct = Math.round(d.confidence * 100);
 
-    // Job 1: load history once, when the page opens
-    fetch("/detections")
-      .then(r => r.json())
-      .then(list => list.forEach(d => addRow(d, false)));
+  const plate = el("td");
+  plate.append(el("span", d.plate_number, "plate"));
 
-    // Job 2: listen for new plates
-    const proto = location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  const conf = el("td"), box = el("div", undefined, "conf");
+  const bar = el("span", undefined, "bar"), fill = el("i");
+  fill.style.width = pct + "%";
+  fill.style.background = `var(--${pct >= 85 ? "green" : pct >= 70 ? "amber" : "red"})`;
+  bar.append(fill);
+  box.append(el("span", pct + "%"), bar);
+  conf.append(box);
 
-    ws.onopen = () => status.textContent = "live";
-    ws.onclose = () => status.textContent = "disconnected";
+  const time = el("td");
+  time.title = when.toLocaleString();
+  time.append(el("span", when.toLocaleTimeString("en-GB")),
+              el("span", when.toLocaleDateString("en-GB", {day: "2-digit", month: "short"}), "date"));
 
-    ws.onmessage = (event) => {
-        console.log("received:", event.data);
-        const d = JSON.parse(event.data);
-        addRow(d, true);
-    };
-  </script>
+  tr.append(plate, el("td", d.camera_id), conf, time);
+  return tr;
+}
+
+function store(d) {
+  if (items.has(d.event_id)) return false;
+  items.set(d.event_id, {...d, row: makeRow(d), at: Date.parse(d.captured_at)});
+  if (![...$("camera").options].some(o => o.value === d.camera_id))
+    $("camera").add(new Option(d.camera_id));
+  return true;
+}
+
+function render() {
+  let list = [...items.values()].sort((a, b) => b.at - a.at);
+  list.slice(MAX_ROWS).forEach(d => items.delete(d.event_id));
+  list = list.slice(0, MAX_ROWS);
+
+  const query = $("search").value.replace(/[^a-z0-9]/gi, "").toUpperCase();
+  const cam = $("camera").value;
+  const shown = list.filter(d => d.plate_number.toUpperCase().includes(query) && (!cam || d.camera_id === cam));
+
+  if (shown.length) {
+    $("body").replaceChildren(...shown.map(d => d.row));
+  } else {
+    const tr = el("tr"), td = el("td", list.length ? "No plates match this filter." : "No plates logged yet.", "empty");
+    td.colSpan = 4;
+    tr.append(td);
+    $("body").replaceChildren(tr);
+  }
+
+  $("total").textContent = total ?? list.length + (capped ? "+" : "");
+  $("avg").textContent = list.length
+    ? Math.round(100 * list.reduce((s, d) => s + d.confidence, 0) / list.length) + "%" : "–";
+  tick();
+}
+
+function tick() {
+  const newest = Math.max(...[...items.values()].map(d => d.at));
+  if (!isFinite(newest)) return;
+  const s = Math.max(0, Math.round((Date.now() - newest) / 1000));
+  $("last").textContent = s < 60 ? s + "s ago" : s < 3600 ? Math.floor(s / 60) + "m ago"
+    : s < 86400 ? Math.floor(s / 3600) + "h ago" : Math.floor(s / 86400) + "d ago";
+}
+
+async function getJSON(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(res.status);
+  return res.json();
+}
+
+async function loadHistory() {
+  try {
+    const rows = await getJSON("/detections");
+    capped = rows.length >= 50;
+    rows.forEach(store);
+    $("warn").hidden = true;
+  } catch {
+    $("warn").textContent = "Could not load saved plates. Check the uvicorn terminal.";
+    $("warn").hidden = false;
+  }
+  try { total = (await getJSON("/detections/count")).total; }
+  catch { total = null; }              // endpoint not added: show loaded count
+  render();
+}
+
+function setStatus(state, label) {
+  $("pill").dataset.state = state;
+  $("pill").textContent = label;
+}
+
+function connect() {
+  const scheme = location.protocol === "https:" ? "wss://" : "ws://";
+  const ws = new WebSocket(scheme + location.host + "/ws");
+  ws.onopen = () => { failures = 0; setStatus("live", "Live"); loadHistory(); };
+  ws.onmessage = e => {
+    const d = JSON.parse(e.data);
+    if (!store(d)) return;
+    if (total !== null) total++;
+    const row = items.get(d.event_id).row;
+    row.className = "new";
+    row.addEventListener("animationend", () => row.className = "", {once: true});
+    render();
+  };
+  ws.onclose = () => {
+    failures++;
+    failures < 5 ? setStatus("retry", "Reconnecting") : setStatus("offline", "Offline");
+    setTimeout(connect, 2000);
+  };
+}
+
+$("search").oninput = $("camera").onchange = render;
+new ResizeObserver(() => document.documentElement.style.setProperty(
+  "--head", document.querySelector("header").offsetHeight + "px"
+)).observe(document.querySelector("header"));
+setInterval(tick, 1000);
+render();
+connect();
+</script>
 </body>
 </html>
